@@ -68,6 +68,17 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
             Pattern.compile("[\\u0000-\\u001F\\uD800-\\uDFFF\\uFFFE-\\uFFFF&&[^\\u0009\\u000A\\u000D]]");
     private static final Pattern conditionalDirectives =
             Pattern.compile("<?!?\\[\\s*(?:end)?if[^]]*\\]>?");
+    /*
+     * End tags of the elements whose content browsers parse as raw text
+     * (no comments are recognized inside them).
+     */
+    private static final Pattern rawTextEndTags =
+            Pattern.compile("</(?:script|style|title|textarea|xmp|iframe|noembed|noframes|noscript)", Pattern.CASE_INSENSITIVE);
+    /*
+     * Sequences that make browsers end a comment before the parser does:
+     * "--!>" anywhere, or comment data starting with ">" or "->" ("<!-->", "<!--->").
+     */
+    private static final Pattern earlyCommentEndings = Pattern.compile("--!>|^-?>");
 
     private static final Queue<CachedItem> cachedItems = new ConcurrentLinkedQueue<CachedItem>();
 
@@ -211,6 +222,7 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
 
         parser.setFeature("http://cyberneko.org/html/features/scanner/style/strip-cdata-delims", false);
         parser.setFeature("http://cyberneko.org/html/features/scanner/cdata-sections", true);
+        parser.setFeature("http://cyberneko.org/html/features/parse-noscript-content", false);
 
         try {
             parser.setFeature("http://cyberneko.org/html/features/enforce-strict-attribute-names", true);
@@ -401,12 +413,19 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
 
         try {
 
-            Node firstChild = ele.getFirstChild();
-            if (firstChild != null) {
+            int childNodesCount = ele.getChildNodes().getLength();
+            if (childNodesCount > 0) {
+                StringBuffer toScan = new StringBuffer();
 
-                String toScan = firstChild.getNodeValue();
+                for (int i = 0; i < ele.getChildNodes().getLength(); i++) {
+                    Node childNode = ele.getChildNodes().item(i);
+                    if (toScan.length() > 0) {
+                        toScan.append("\n");
+                    }
+                    toScan.append(childNode.getTextContent());
+                }
 
-                CleanResults cr = styleScanner.scanStyleSheet(toScan, policy.getMaxInputSize());
+                CleanResults cr = styleScanner.scanStyleSheet(toScan.toString(), policy.getMaxInputSize());
 
                 errorMessages.addAll(cr.getErrorMessages());
 
@@ -418,18 +437,30 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
                  * break all CSS. To prevent that, we have this check.
                  */
 
-                final String cleanHTML = cr.getCleanHTML();
+                String cleanHTML = cr.getCleanHTML();
+                cleanHTML = cleanHTML == null || cleanHTML.equals("") ? "/* */" : cleanHTML;
 
-                if (cleanHTML == null || cleanHTML.equals("")) {
-
-                    firstChild.setNodeValue("/* */");
-
-                } else {
-
+                /*
+                 * First node present may not be Text and setNodeValue will not work.
+                 * If not a Text node, create one at the beginning before removal of the rest, if any.
+                 */
+                Node firstChild = ele.getFirstChild();
+                if (firstChild instanceof Text) {
                     firstChild.setNodeValue(cleanHTML);
-
+                } else {
+                    ele.insertBefore(document.createTextNode(cleanHTML), firstChild);
+                    childNodesCount++;
                 }
 
+                /*
+                 * Remove every other node after cleaning CSS, there will
+                 * be only one node in the end, as it always should have.
+                 * Starting from the end due to list updating on the fly.
+                 */
+                for (int i = childNodesCount - 1; i >= 1; i--) {
+                    Node childNode = ele.getChildNodes().item(i);
+                    ele.removeChild(childNode);
+                }
             }
 
         } catch (DOMException e) {
@@ -704,7 +735,20 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
             // Strip conditional directives regardless of the
             // PRESERVE_COMMENTS setting.
             if (value != null) {
-                ((Comment) node).setData(conditionalDirectives.matcher(value).replaceAll(""));
+                value = conditionalDirectives.matcher(value).replaceAll("");
+                /*
+                 * A comment that ends up inside a raw text element (e.g. a
+                 * self-closed <textarea/> or <xmp/>) is plain text for a
+                 * browser, so an end tag in it would close the element and
+                 * let the rest of the comment run as markup (mXSS). The same
+                 * happens when a browser ends the comment earlier than the
+                 * parser did (e.g. at "--!>").
+                 */
+                if (rawTextEndTags.matcher(value).find() || earlyCommentEndings.matcher(value).find()) {
+                    node.getParentNode().removeChild(node);
+                } else {
+                    ((Comment) node).setData(value);
+                }
             }
         }
     }

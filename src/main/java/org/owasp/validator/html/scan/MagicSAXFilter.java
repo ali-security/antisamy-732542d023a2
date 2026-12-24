@@ -116,6 +116,17 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
 
     private static final Pattern conditionalDirectives =
             Pattern.compile("<?!?\\[\\s*(?:end)?if[^]]*\\]>?");
+    /*
+     * End tags of the elements whose content browsers parse as raw text
+     * (no comments are recognized inside them).
+     */
+    private static final Pattern rawTextEndTags =
+            Pattern.compile("</(?:script|style|title|textarea|xmp|iframe|noembed|noframes|noscript)", Pattern.CASE_INSENSITIVE);
+    /*
+     * Sequences that make browsers end a comment before the parser does:
+     * "--!>" anywhere, or comment data starting with ">" or "->" ("<!-->", "<!--->").
+     */
+    private static final Pattern earlyCommentEndings = Pattern.compile("--!>|^-?>");
 
     public void comment(XMLString text, Augmentations augs) throws XNIException {
 
@@ -125,7 +136,17 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
 			// PRESERVE_COMMENTS setting.
 			if (value != null) {
                 value = conditionalDirectives.matcher(value).replaceAll("");
-				super.comment(new XMLString(value.toCharArray(), 0, value.length()), augs);
+                /*
+                 * A comment that ends up inside a raw text element (e.g. a
+                 * self-closed <textarea/> or <xmp/>) is plain text for a
+                 * browser, so an end tag in it would close the element and
+                 * let the rest of the comment run as markup (mXSS). The same
+                 * happens when a browser ends the comment earlier than the
+                 * parser did (e.g. at "--!>").
+                 */
+                if (!rawTextEndTags.matcher(value).find() && !earlyCommentEndings.matcher(value).find()) {
+                    super.comment(new XMLString(value.toCharArray(), 0, value.length()), augs);
+                }
 			}
 		}
 	}
